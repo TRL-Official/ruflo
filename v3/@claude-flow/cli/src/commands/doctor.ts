@@ -15,6 +15,7 @@ import { createHash } from 'crypto';
 import { ownInstallAncestors } from '../plugins/own-install.js';
 import { checkNativeAddonHeaders } from './doctor-native-addon.js';
 import { checkProjectAutoApproveSettings } from './doctor-auto-approve.js';
+import { checkProvenance } from './doctor-provenance.js';
 import { execSync, exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import { decodeKey, isEncryptionEnabled } from '../encryption/vault.js';
@@ -1442,7 +1443,7 @@ async function checkFederationBreaker(): Promise<HealthCheck> {
         status: 'warn',
         message:
           '@claude-flow/plugin-agent-federation loaded but FederationNodeState export missing — version older than ADR-097 Phase 2',
-        fix: 'Upgrade: npm install @claude-flow/plugin-agent-federation@alpha',
+        fix: 'Upgrade: npm install @claude-flow/plugin-agent-federation@latest',
       };
     }
     return {
@@ -1457,7 +1458,7 @@ async function checkFederationBreaker(): Promise<HealthCheck> {
       status: 'pass',
       message:
         'Federation plugin not installed (optional) — install only if you need cross-installation peering',
-      fix: 'npm install --save @claude-flow/plugin-agent-federation@alpha',
+      fix: 'npm install --save @claude-flow/plugin-agent-federation@latest',
     };
   }
 }
@@ -1673,6 +1674,12 @@ async function checkBuildTools(): Promise<HealthCheck> {
   }
 }
 
+/**
+ * Registry query behind Version Freshness. Releases go to the `latest` dist-tag
+ * (the one the fix advice installs); `alpha` is frozen (ADR-513, #5079).
+ */
+export const VERSION_FRESHNESS_QUERY = 'npm view @claude-flow/cli@latest version';
+
 // Check for stale npx cache (version freshness)
 async function checkVersionFreshness(): Promise<HealthCheck> {
   try {
@@ -1718,10 +1725,9 @@ async function checkVersionFreshness(): Promise<HealthCheck> {
                   process.env.npm_execpath?.includes('npx') ||
                   process.cwd().includes('_npx');
 
-    // Query npm for latest version (using alpha tag since that's what we publish to)
     let latestVersion = currentVersion;
     try {
-      const npmInfo = await runCommand('npm view @claude-flow/cli@alpha version', 5000);
+      const npmInfo = await runCommand(VERSION_FRESHNESS_QUERY, 5000);
       latestVersion = npmInfo.trim();
     } catch {
       // Can't reach npm registry - skip check
@@ -2627,7 +2633,7 @@ export const doctorCommand: Command = {
     {
       name: 'component',
       short: 'c',
-      description: 'Check specific component (version, node, npm, config, daemon, memory, api, git, mcp, mcp-overhead, claude, browser, disk, typescript, agentic-flow, encryption, federation, funnel, proxy, auth, typesafe, mods, headless-plugins, metaharness)',
+      description: 'Check specific component (version, node, npm, config, daemon, memory, api, git, mcp, mcp-overhead, claude, browser, disk, typescript, agentic-flow, encryption, federation, funnel, proxy, auth, typesafe, mods, headless-plugins, provenance, metaharness)',
       type: 'string'
     },
     {
@@ -2656,6 +2662,7 @@ export const doctorCommand: Command = {
     { command: 'claude-flow doctor --json -c node', description: 'Emit machine-readable health checks' },
     { command: 'claude-flow doctor', description: 'Run full health check' },
     { command: 'claude-flow doctor --fix', description: 'Print suggested fix commands (does not auto-apply)' },
+    { command: 'claude-flow doctor -c provenance', description: 'Check SLSA provenance of the pinned ruflo packages (ADR-545)' },
     { command: 'claude-flow doctor --install', description: 'Auto-install missing dependencies' },
     { command: 'claude-flow doctor -c version', description: 'Check for stale npx cache' },
     { command: 'claude-flow doctor -c claude', description: 'Check Claude Code CLI only' },
@@ -2682,6 +2689,8 @@ export const doctorCommand: Command = {
     // on display names or on whether the full or component suite was selected.
     const helperCheck = () => checkHelperIntegrity();
     const nativeAddonCheck = () => checkNativeAddonHeaders();
+    // ADR-545 — network-bound, so only via --component provenance.
+    const provenanceCheck = () => checkProvenance();
 
     // #2677: `--component memory` now runs the whole memory-health suite,
     // not just the existence check. Values can be a single check or an
@@ -2741,6 +2750,7 @@ export const doctorCommand: Command = {
       'learning-loop': checkLearningLoop, // #4581 — verified-outcome learning loop
       'compact-snapshots': checkCompactSnapshots, // ADR-505 — snapshots must be gitignored
       'headless-plugins': checkHeadlessPlugins, // ADR-510 — mods under claude -p (spawns claude; not in bare doctor)
+      'provenance': provenanceCheck, // ADR-545 — registry SLSA provenance (network; not in bare doctor)
     };
 
     if (component !== undefined && !Object.hasOwn(componentMap, component)) {
@@ -2904,7 +2914,7 @@ export const doctorCommand: Command = {
       [checkProxyBindAddress, 'proxy-bind'], [checkAuth, 'auth'],
       [checkTypesafeRouter, 'typesafe'], [checkMods, 'mods'],
       [checkLearningLoop, 'learning-loop'], [checkHeadlessPlugins, 'headless-plugins'],
-      [checkCompactSnapshots, 'compact-snapshots'],
+      [checkCompactSnapshots, 'compact-snapshots'], [provenanceCheck, 'provenance'],
     ]);
     nativeAgentDbChecks.forEach((check, index) => {
       // The path distinguishes simultaneous authority files; normalize separators.

@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { register } from '../../../../../plugins/ruflo-mods/hooks/register';
 import { isTestPath, isVerifierConfig, narrows, relativePath, shellTouches } from '../../../../../plugins/ruflo-mods/hooks/loop/taint';
 import { classify } from '../../../../../plugins/ruflo-mods/hooks/loop/verifier';
-import { buildLessons, ingestVerifiedOutcomes, lessonId, parseRecord, type SonaLike } from '../../src/memory/verified-outcomes.js';
+import { buildLessons, ingestVerifiedOutcomes, lessonId, parseRecord, readLedger, type SonaLike } from '../../src/memory/verified-outcomes.js';
 import { DEFAULT_LOOP_CONFIG, holdReason, parseLoopConfig, type LoopConfig } from '../../src/memory/verified-guards.js';
 import { pickCheck, type ReverifyCheck, type ReverifyRunner } from '../../src/memory/verified-reverify.js';
 import { loadMod, memoryWorld, type World } from './harness';
@@ -172,6 +172,19 @@ describe('CLI ingest defences', () => {
     expect(parseRecord(rec('vt-3', { taint: undefined, session: 'bad session!' }))).toMatchObject({ taint: [], session: null });
   });
 
+  it('screens legacy task, verifier evidence and ledger evidence for secret shapes (#5067)', () => {
+    const token = 'ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ab';
+    expect(parseRecord(rec('vt-1', { task: `fix ${token}` }))).toBeNull();
+
+    const parsed = parseRecord(rec('vt-2', { verifier: { kind: 'test', command: `npm test -- --token=${token}`, passed: true } }));
+    expect(parsed!.verifier!.command).not.toContain(token);
+    expect(parsed!.verifier!.command).toContain('[redacted]');
+
+    const ledger = readLedger(JSON.stringify({ version: 1, ids: [], patterns: { k: { evidence: `npm test -- --token=${token}`, at: 1 } } }));
+    expect(ledger.patterns.k!.evidence).not.toContain(token);
+    expect(ledger.patterns.k!.evidence).toContain('[redacted]');
+  });
+
   it('counts a tainted success and never sends it to SONA (§2.2)', async () => {
     seed([rec('vt-1'), rec('vt-2', { taint: ['edited-tests'] }), rec('vt-3', { taint: ['narrowed-verifier'] })]);
     const { sona, calls } = fakeSona();
@@ -182,6 +195,21 @@ describe('CLI ingest defences', () => {
     // Ingested once: a re-read does not count them again.
     const again = await ingestVerifiedOutcomes({ root: dir, sona, force: true, config: cfg() });
     expect(again.ingested.tainted).toBe(0);
+  });
+
+  it('counts a verified success whose task was stored as [redacted] and never sends it to SONA (#5067)', async () => {
+    seed([rec('vt-1'), rec('vt-2', { task: '[redacted]' }), rec('vt-3', { task: '[redacted]', outcome: 'verified-failure', verifier: { kind: 'test', command: 'npm test', passed: false } })]);
+    const { sona, calls } = fakeSona();
+    const r = await ingestVerifiedOutcomes({ root: dir, sona, force: true, config: cfg() });
+    expect(calls.map((c) => c.id)).toEqual(['vt-1']);
+    expect(r.ingested).toMatchObject({ verifiedSuccess: 2, verifiedFailure: 1 });
+  });
+
+  it('narrows() reads shell words: a partly quoted weakening flag is still that flag (#5067)', () => {
+    expect(narrows('npx jest --pass"WithNoTests"', 'test')).toBe(true);
+    expect(narrows("npx jest '--passWithNoTests'", 'test')).toBe(true);
+    expect(narrows('npx jest -t "not --passWithNoTests"', 'test')).toBe(true); // -t itself narrows
+    expect(narrows('npx jest src', 'test')).toBe(false);
   });
 
   it('allowTaint lets exactly the listed class through (negative control: allowing every class trains them all)', async () => {

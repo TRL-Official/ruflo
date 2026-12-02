@@ -19,7 +19,9 @@ import { encodeEmbeddingQ8, MAX_LIST_EMBEDDINGS, type EmbeddingQ8 } from './embe
 import * as fs from 'fs';
 import * as path from 'path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { hostname } from 'node:os';
 import { readFileMaybeEncrypted, writeDbImagePreservingFormat, writeFileAtomic, writeFileRestricted } from '../fs-secure.js';
 import {
   _resetEmbeddingConfigCache,
@@ -699,9 +701,11 @@ export async function getHNSWIndex(options?: {
       storagePath: hnswPath  // Persistent storage!
     } as any);
 
-    // Load metadata (entry info) if exists
+    // Load metadata (entry info) if exists. A forced rebuild starts from
+    // SQLite instead: vectors left in the persisted index without metadata
+    // cannot resolve into results.
     const entries = new Map<string, HNSWEntry>();
-    if (fs.existsSync(metadataPath)) {
+    if (!options?.forceRebuild && fs.existsSync(metadataPath)) {
       try {
         const metadataJson = fs.readFileSync(metadataPath, 'utf-8');
         const metadata = JSON.parse(metadataJson) as Array<[string, HNSWEntry]>;
@@ -722,7 +726,7 @@ export async function getHNSWIndex(options?: {
 
     // Check if index already has data (from persistent storage)
     const existingLen = await db.len();
-    if (existingLen > 0 && entries.size > 0) {
+    if (!options?.forceRebuild && existingLen > 0 && entries.size > 0) {
       // Index loaded from disk, skip SQLite sync
       hnswIndex.initialized = true;
       hnswInitializing = false;
@@ -736,11 +740,13 @@ export async function getHNSWIndex(options?: {
         const fileBuffer = readFileMaybeEncrypted(dbPath, null);
         const sqlDb = new SQL.Database(fileBuffer);
 
-        // Load all entries with embeddings
+        // Load entries with embeddings, newest first so the cap drops the
+        // oldest rows rather than an arbitrary set.
         const result = sqlDb.exec(`
           SELECT id, key, namespace, content, embedding
           FROM memory_entries
           WHERE status = 'active' AND embedding IS NOT NULL
+          ORDER BY updated_at DESC
           LIMIT 10000
         `);
 
@@ -771,6 +777,7 @@ export async function getHNSWIndex(options?: {
         }
 
         sqlDb.close();
+        if (options?.forceRebuild) saveHNSWMetadata();
       } catch {
         // SQLite load failed, start with empty index
       }
@@ -911,8 +918,11 @@ export async function searchHNSWIndex(
   options?: {
     k?: number;
     namespace?: string;
+    /** #5065: search only an index already open in this process; never open or build one. */
+    existingOnly?: boolean;
   }
 ): Promise<Array<{ id: string; key: string; content: string; score: number; namespace: string }> | null> {
+  if (options?.existingOnly && !hnswIndex?.initialized) return null;
   // ADR-053: Try AgentDB v3 bridge first
   const bridge = await getBridge();
   if (bridge) {
@@ -1355,6 +1365,51 @@ export interface MemoryInitResult {
   error?: string;
 }
 
+// Required columns that may be missing in older schemas
+// Issue #977: 'type' column was missing from this list, causing store failures on older DBs
+const MEMORY_ENTRY_COLUMNS: ReadonlyArray<{ name: string; definition: string }> = [
+  { name: 'content', definition: "content TEXT DEFAULT ''" },
+  { name: 'type', definition: "type TEXT DEFAULT 'semantic'" },
+  { name: 'embedding', definition: 'embedding TEXT' },
+  { name: 'embedding_model', definition: "embedding_model TEXT DEFAULT 'local'" },
+  { name: 'embedding_dimensions', definition: 'embedding_dimensions INTEGER' },
+  { name: 'tags', definition: 'tags TEXT' },
+  { name: 'metadata', definition: 'metadata TEXT' },
+  { name: 'owner_id', definition: 'owner_id TEXT' },
+  { name: 'expires_at', definition: 'expires_at INTEGER' },
+  { name: 'last_accessed_at', definition: 'last_accessed_at INTEGER' },
+  { name: 'access_count', definition: 'access_count INTEGER DEFAULT 0' },
+  { name: 'status', definition: "status TEXT DEFAULT 'active'" },
+  // ADR-323: older DBs predate provenance typing entirely — backfilled
+  // as 'unknown' via the DEFAULT, same convention as 'type'/'status'
+  // above (no CHECK on the ALTER; enforcement happens in storeEntry()/
+  // bridgeStoreEntry() so an invalid value gets a CLI-friendly error
+  // instead of a raw SQLite constraint failure).
+  { name: 'provenance_type', definition: "provenance_type TEXT DEFAULT 'unknown'" }
+];
+
+/**
+ * #5065: why a read cannot serve this store without migrating it, or null when
+ * it can. Loads the image and reads PRAGMA table_info only: no lock, no write.
+ * The search and read-only list fallbacks call this instead of
+ * ensureSchemaColumns, which locks and may ALTER/backfill.
+ */
+export async function readOnlySchemaError(dbPath: string): Promise<string | null> {
+  const initSqlJs = (await import('sql.js')).default;
+  const SQL = await initSqlJs();
+  const db = new SQL.Database(readFileMaybeEncrypted(dbPath, null));
+  try {
+    const info = db.exec('PRAGMA table_info(memory_entries)');
+    const existing = new Set(info[0]?.values?.map(row => row[1] as string) || []);
+    if (existing.size === 0) return 'memory.db has no memory_entries table; this read does not create one';
+    const missing = MEMORY_ENTRY_COLUMNS.map(c => c.name).filter(n => !existing.has(n));
+    if (missing.length === 0) return null;
+    return `memory.db schema is out of date (missing: ${missing.join(', ')}); this read does not migrate it. Any memory write (e.g. \`ruflo memory store\`) upgrades it.`;
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Ensure memory_entries table has all required columns
  * Adds missing columns for older databases (e.g., 'content' column)
@@ -1387,28 +1442,7 @@ export async function ensureSchemaColumns(dbPath: string, options: { encryptWrit
         tableInfo[0]?.values?.map(row => row[1] as string) || []
       );
 
-      // Required columns that may be missing in older schemas
-      // Issue #977: 'type' column was missing from this list, causing store failures on older DBs
-      const requiredColumns: Array<{ name: string; definition: string }> = [
-        { name: 'content', definition: "content TEXT DEFAULT ''" },
-        { name: 'type', definition: "type TEXT DEFAULT 'semantic'" },
-        { name: 'embedding', definition: 'embedding TEXT' },
-        { name: 'embedding_model', definition: "embedding_model TEXT DEFAULT 'local'" },
-        { name: 'embedding_dimensions', definition: 'embedding_dimensions INTEGER' },
-        { name: 'tags', definition: 'tags TEXT' },
-        { name: 'metadata', definition: 'metadata TEXT' },
-        { name: 'owner_id', definition: 'owner_id TEXT' },
-        { name: 'expires_at', definition: 'expires_at INTEGER' },
-        { name: 'last_accessed_at', definition: 'last_accessed_at INTEGER' },
-        { name: 'access_count', definition: 'access_count INTEGER DEFAULT 0' },
-        { name: 'status', definition: "status TEXT DEFAULT 'active'" },
-        // ADR-323: older DBs predate provenance typing entirely — backfilled
-        // as 'unknown' via the DEFAULT, same convention as 'type'/'status'
-        // above (no CHECK on the ALTER; enforcement happens in storeEntry()/
-        // bridgeStoreEntry() so an invalid value gets a CLI-friendly error
-        // instead of a raw SQLite constraint failure).
-        { name: 'provenance_type', definition: "provenance_type TEXT DEFAULT 'unknown'" }
-      ];
+      const requiredColumns = MEMORY_ENTRY_COLUMNS;
 
       let modified = false;
       for (const col of requiredColumns) {
@@ -3321,8 +3355,12 @@ export async function searchEntries(options: {
       return { success: false, results: [], searchTime: 0, error: 'Database not found' };
     }
 
-    // Ensure schema has all required columns (migration for older DBs)
-    await ensureSchemaColumns(dbPath);
+    // #5065: a search never migrates, locks or persists anything. A store that
+    // needs migrating is refused instead (any write upgrades it).
+    const schemaError = await readOnlySchemaError(dbPath);
+    if (schemaError) {
+      return { success: false, results: [], searchTime: Date.now() - startTime, error: schemaError };
+    }
 
     // Generate query embedding
     const queryEmb = await generateEmbedding(query);
@@ -3334,7 +3372,8 @@ export async function searchEntries(options: {
       // #4203: build/rebuild on demand — without this the index was only ever
       // populated by the explicit `embeddings_rabitq_build` tool, so this
       // pre-filter always missed.
-      await ensureRabitqIndex({ dbPath, dimensions: queryEmbedding.length });
+      // #5065: built in memory only; a search does not write rabitq.meta.json.
+      await ensureRabitqIndex({ dbPath, dimensions: queryEmbedding.length, persistMeta: false });
       const rabitqCandidates = await searchRabitq(queryEmbedding, { k: limit * 2, namespace: effectiveNamespace });
       if (rabitqCandidates && rabitqCandidates.length > 0) {
         // Rerank candidates with exact cosine similarity from SQLite
@@ -3392,9 +3431,12 @@ export async function searchEntries(options: {
     } catch { /* RaBitQ unavailable, fall through */ }
 
     // Try HNSW search (150x faster than brute-force)
+    // #5065: only an index this process already opened. Opening one creates
+    // and writes hnsw.index (and saves its metadata); the scan below covers it.
     const hnswResults = await searchHNSWIndex(queryEmbedding, {
       k: provenanceFilter?.length ? Math.max(limit * 4, limit + 32) : limit,
       namespace: effectiveNamespace,
+      existingOnly: true,
     });
     if (hnswResults && hnswResults.length > 0) {
       // Filter by threshold
@@ -3465,8 +3507,12 @@ export async function searchEntries(options: {
       whereClauses.push(`provenance_type IN (${provenanceFilter.map(() => '?').join(',')})`);
       whereParams.push(...provenanceFilter);
     }
+    // #2982: without ORDER BY, SQLite returns the oldest-inserted rows, so past
+    // the window the newest entries were never scored. Read newest first, with
+    // the same window as the memory bridge (#4397, CLAUDE_FLOW_SEARCH_WINDOW).
+    const { resolveBridgeSearchWindow } = await import('./memory-bridge.js');
     const searchStmt = db.prepare(
-      `SELECT id, key, namespace, content, embedding, provenance_type FROM memory_entries WHERE ${whereClauses.join(' AND ')} LIMIT 1000`
+      `SELECT id, key, namespace, content, embedding, provenance_type FROM memory_entries WHERE ${whereClauses.join(' AND ')} ORDER BY updated_at DESC LIMIT ${resolveBridgeSearchWindow()}`
     );
     if (whereParams.length > 0) {
       searchStmt.bind(whereParams);
@@ -3585,6 +3631,11 @@ export async function listEntries(options: {
   includeExpired?: boolean;
   /** Require entries to include all of these tags (AND). */
   tags?: string[];
+  /**
+   * #5065: the sql.js fallback takes no lock and never migrates; a store that
+   * needs migrating is refused. For read-only tools (memory_search_unified).
+   */
+  readOnly?: boolean;
 }): Promise<{
   success: boolean;
   entries: {
@@ -3648,13 +3699,18 @@ export async function listEntries(options: {
 
     // Listing can migrate/backfill the schema, so it is also a whole-image
     // writer. The newly selected native mirror may still have a live WAL.
-    await releaseOwnNativeHandle(dbPath);
+    if (!options.readOnly) await releaseOwnNativeHandle(dbPath);
     if (await hasNativeWalSidecars(dbPath)) {
       return { success: false, entries: [], total: 0, error: await walRefusalError('read/write') };
     }
 
-    // Ensure schema has all required columns (migration for older DBs)
-    await ensureSchemaColumns(dbPath, options);
+    if (options.readOnly) {
+      const schemaError = await readOnlySchemaError(dbPath);
+      if (schemaError) return { success: false, entries: [], total: 0, error: schemaError };
+    } else {
+      // Ensure schema has all required columns (migration for older DBs)
+      await ensureSchemaColumns(dbPath, options);
+    }
 
     const initSqlJs = (await import('sql.js')).default;
     const SQL = await initSqlJs();
@@ -4154,7 +4210,168 @@ export async function deleteEntry(options: {
 // which is the concrete case this feature needs to be safe against.
 
 const MEMORY_DB_LOCK_STALE_MS = 10_000;
+const MEMORY_DB_LOCK_UNVERIFIABLE_STALE_MS = 5 * 60_000;
 const MEMORY_DB_LOCK_ACQUIRE_TIMEOUT_MS = 15_000;
+const MEMORY_DB_LOCK_IDENTITY = (() => {
+  let pidns: string | undefined;
+  let boot: string | undefined;
+  if (process.platform === 'linux') {
+    try {
+      pidns = fs.readlinkSync('/proc/self/ns/pid');
+      boot = fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    } catch { /* missing Linux identity requires the longer stale lease */ }
+  }
+  return { host: hostname(), platform: process.platform, pidns, boot };
+})();
+
+interface MemoryDbLockSnapshot {
+  content: string;
+  mtimeMs: number;
+  dev: number;
+  ino: number;
+}
+
+function readMemoryDbLock(lockFile: string): MemoryDbLockSnapshot | undefined {
+  let fd: number | undefined;
+  try {
+    if (!fs.lstatSync(lockFile).isFile()) return undefined;
+    fd = fs.openSync(lockFile, fs.constants.O_RDONLY
+      | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 1024) return undefined;
+    const buffer = Buffer.alloc(1025);
+    const size = fs.readSync(fd, buffer, 0, buffer.length, 0);
+    if (size > 1024) return undefined;
+    return { content: buffer.toString('utf8', 0, size), mtimeMs: stat.mtimeMs, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function memoryDbLockOwnerState(content: string): 'live' | 'dead' | 'unknown' {
+  try {
+    const owner = JSON.parse(content);
+    // A PID alone (including the legacy format) cannot identify an owner
+    // across hosts, kernel boots or container PID namespaces.
+    if (!owner || owner.host !== MEMORY_DB_LOCK_IDENTITY.host
+      || owner.platform !== MEMORY_DB_LOCK_IDENTITY.platform
+      || owner.pidns !== MEMORY_DB_LOCK_IDENTITY.pidns
+      || owner.boot !== MEMORY_DB_LOCK_IDENTITY.boot) return 'unknown';
+    if (process.platform === 'linux'
+      && (!MEMORY_DB_LOCK_IDENTITY.pidns || !MEMORY_DB_LOCK_IDENTITY.boot)) return 'unknown';
+    const pid = owner.pid;
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return 'unknown';
+    try {
+      process.kill(pid, 0);
+      return 'live';
+    } catch (error) {
+      // EPERM and unexpected probe failures are not evidence of a dead owner.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPERM') return 'live';
+      return code === 'ESRCH' ? 'dead' : 'unknown';
+    }
+  } catch {
+    return 'unknown';
+  }
+}
+
+function memoryDbLockCanBeReclaimed(snapshot: MemoryDbLockSnapshot): boolean {
+  const age = Date.now() - snapshot.mtimeMs;
+  if (age <= MEMORY_DB_LOCK_STALE_MS) return false;
+  // A live owner renews every few seconds, so five minutes without renewal
+  // means the owner is gone even when its PID still answers: the PID may have
+  // been reused by an unrelated process, or (on macOS/Windows, which have no
+  // boot id) the lock may predate a reboot. The same lease covers owners whose
+  // PID cannot be scoped to this host/boot/namespace.
+  if (age > MEMORY_DB_LOCK_UNVERIFIABLE_STALE_MS) return true;
+  // Inside the lease, only a verifiably dead owner may be taken over. A live
+  // owner whose event loop is briefly blocked keeps its lock.
+  return memoryDbLockOwnerState(snapshot.content) === 'dead';
+}
+
+function sameMemoryDbLock(a: MemoryDbLockSnapshot | undefined, b: MemoryDbLockSnapshot): boolean {
+  return a?.dev === b.dev && a.ino === b.ino && a.content === b.content && a.mtimeMs === b.mtimeMs;
+}
+
+function removeExpiredMemoryDbLockFile(file: string): void {
+  const snapshot = readMemoryDbLock(file);
+  // Same rule as the main lock: a provably dead owner's guard or candidate is
+  // removable once the short stale window passes, not only after the lease.
+  if (!snapshot || !memoryDbLockCanBeReclaimed(snapshot)) return;
+  try {
+    if (sameMemoryDbLock(readMemoryDbLock(file), snapshot)) fs.unlinkSync(file);
+  } catch { /* already removed or replaced */ }
+}
+
+function cleanupMemoryDbLockCandidates(lockFile: string): void {
+  const prefix = `${path.basename(lockFile)}.`;
+  try {
+    for (const name of fs.readdirSync(path.dirname(lockFile))) {
+      if (name.startsWith(prefix)
+        && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(name.slice(prefix.length))) {
+        removeExpiredMemoryDbLockFile(path.join(path.dirname(lockFile), name));
+      }
+    }
+  } catch { /* candidate cleanup must not prevent acquiring the lock */ }
+}
+
+/** Returns a separate descriptor only when hard-link publication is unavailable. */
+function publishMemoryDbLock(ownerFile: string, target: string, ownership: string): number | undefined {
+  try {
+    fs.linkSync(ownerFile, target);
+    return undefined;
+  } catch (error) {
+    if (!['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM', 'EXDEV'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+  }
+  // Preserve the original O_EXCL protocol on filesystems without hard links.
+  // A crash before writing ownership leaves an empty file recoverable by lease.
+  const fd = fs.openSync(target, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, ownership);
+    return fd;
+  } catch (error) {
+    const owned = fs.fstatSync(fd);
+    fs.closeSync(fd);
+    try {
+      const current = fs.lstatSync(target);
+      if (current.dev === owned.dev && current.ino === owned.ino) fs.unlinkSync(target);
+    } catch { /* already removed or replaced */ }
+    throw error;
+  }
+}
+
+function reclaimStaleMemoryDbLock(lockFile: string, ownerFile: string, ownership: string): boolean {
+  const previous = readMemoryDbLock(lockFile);
+  if (!previous || !memoryDbLockCanBeReclaimed(previous)) return false;
+
+  // Only one reclaimer may inspect and unlink an orphan at a time. Without
+  // this guard, a second reclaimer could unlink the first successor's lock.
+  const guard = `${lockFile}.reclaim`;
+  let guardFd: number | undefined;
+  try {
+    guardFd = publishMemoryDbLock(ownerFile, guard, ownership);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') removeExpiredMemoryDbLockFile(guard);
+    return false;
+  }
+  try {
+    // Another reclaimer may have installed a successor while we waited. Read
+    // again under our guard and preserve renewed or replaced lock inodes.
+    const current = readMemoryDbLock(lockFile);
+    if (!current || !sameMemoryDbLock(current, previous) || !memoryDbLockCanBeReclaimed(current)) return false;
+    if (readMemoryDbLock(guard)?.content !== ownership
+      || !sameMemoryDbLock(readMemoryDbLock(lockFile), current)) return false;
+    fs.unlinkSync(lockFile);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (guardFd !== undefined) fs.closeSync(guardFd);
+    try { if (readMemoryDbLock(guard)?.content === ownership) fs.unlinkSync(guard); } catch { /* preserve a replacement */ }
+  }
+}
 
 function delayMs(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
@@ -4172,8 +4389,10 @@ function delayMs(ms: number): Promise<void> {
 const heldMemoryDbLocks = new AsyncLocalStorage<ReadonlySet<string>>();
 
 /**
- * Advisory O_EXCL lock scoped to a single memory.db file (`<dbPath>.lock`),
- * same stale-takeover pattern as services/global-ai-budget.ts.
+ * Advisory exclusive lock scoped to a single memory.db file (`<dbPath>.lock`),
+ * renewed while held and reclaimed after a scoped owner exits, or after five
+ * minutes without renewal when its identity cannot be verified. Hard links
+ * publish complete metadata atomically; O_EXCL is used where unavailable.
  *
  * #2878: sql.js persists by rewriting the whole database image, so every
  * `load → mutate → export → write` sequence is a read-modify-write that a
@@ -4195,34 +4414,52 @@ export async function withMemoryDbLock<T>(dbPath: string, fn: () => Promise<T> |
   nested.add(resolved);
 
   const lockFile = `${resolved}.lock`;
+  cleanupMemoryDbLockCandidates(lockFile);
+  removeExpiredMemoryDbLockFile(`${lockFile}.reclaim`);
+  const token = randomUUID();
+  const ownership = JSON.stringify({ ...MEMORY_DB_LOCK_IDENTITY, pid: process.pid, token });
+  const ownerFile = `${lockFile}.${token}.tmp`;
+  const fd = fs.openSync(ownerFile, 'wx', 0o600);
   const deadline = Date.now() + MEMORY_DB_LOCK_ACQUIRE_TIMEOUT_MS;
-  for (;;) {
-    let fd: number;
-    try {
-      fd = fs.openSync(lockFile, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let acquired = false;
+  let lockFd: number | undefined;
+  try {
+    // Publish fully initialized ownership atomically. A crash while writing
+    // the unique candidate must not leave an empty, unrecoverable lock file.
+    fs.writeFileSync(fd, ownership);
+    for (;;) {
       try {
-        const st = fs.lstatSync(lockFile);
-        if (Date.now() - st.mtimeMs > MEMORY_DB_LOCK_STALE_MS) {
-          fs.unlinkSync(lockFile);
-          continue;
+        lockFd = publishMemoryDbLock(ownerFile, lockFile, ownership);
+        acquired = true;
+        break;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== 'EEXIST') throw e;
+        if (reclaimStaleMemoryDbLock(lockFile, ownerFile, ownership)) continue;
+        if (Date.now() > deadline) {
+          const guard = `${lockFile}.reclaim`;
+          const recovery = fs.existsSync(guard)
+            ? `; inspect the recorded owner of ${guard} and confirm no reclamation is active before manual recovery`
+            : '; inspect the recorded owner before manual recovery';
+          throw new Error(`timed out acquiring memory.db lock: ${lockFile}${recovery}`);
         }
-      } catch { /* raced — retry */ }
-      if (Date.now() > deadline) {
-        throw new Error(`timed out acquiring memory.db lock: ${lockFile}`);
+        await delayMs(25);
       }
-      await delayMs(25);
-      continue;
     }
-
-    fs.writeSync(fd, String(process.pid));
+    heartbeat = setInterval(() => {
+      // Refresh the inode we opened, never a replacement at the same path.
+      const now = new Date();
+      try { fs.futimesSync(lockFd ?? fd, now, now); } catch { /* PID probing still protects a live owner */ }
+    }, Math.floor(MEMORY_DB_LOCK_STALE_MS / 3));
+    heartbeat.unref();
+    return await heldMemoryDbLocks.run(nested, fn);
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    if (lockFd !== undefined) fs.closeSync(lockFd);
     fs.closeSync(fd);
-    try {
-      return await heldMemoryDbLocks.run(nested, fn);
-    } finally {
-      try { fs.unlinkSync(lockFile); } catch { /* already gone */ }
-    }
+    try { if (acquired && readMemoryDbLock(lockFile)?.content === ownership) fs.unlinkSync(lockFile); } catch { /* already gone or replaced */ }
+    try { fs.unlinkSync(ownerFile); } catch { /* already gone */ }
   }
 }
 

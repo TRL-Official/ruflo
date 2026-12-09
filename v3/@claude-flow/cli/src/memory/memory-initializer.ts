@@ -26,6 +26,7 @@ import { readFileMaybeEncrypted, writeDbImagePreservingFormat, writeFileAtomic, 
 import {
   _resetEmbeddingConfigCache,
   DEFAULT_EMBEDDING_DIMENSION,
+  canUseBundledMiniLm,
   resolveEffectiveEmbeddingConfig,
   resolveEmbeddingConfig,
 } from './embedding-config.js';
@@ -881,12 +882,14 @@ export async function reconcileHNSWIndex(dbPath?: string): Promise<number> {
 export async function addToHNSWIndex(
   id: string,
   embedding: number[],
-  entry: HNSWEntry
+  entry: HNSWEntry,
+  /** The stored row's tags and expiry, so the AgentDB mirror keeps them. */
+  row?: { tags: string[]; expiresAt: number | null }
 ): Promise<boolean> {
   // ADR-053: Try AgentDB v3 bridge first
   const bridge = await getBridge();
   if (bridge) {
-    const bridgeResult = await bridge.bridgeAddEmbedding(id, embedding, entry);
+    const bridgeResult = await bridge.bridgeAddEmbedding(id, embedding, { ...entry, ...row });
     if (bridgeResult === true) return true;
   }
 
@@ -2422,9 +2425,9 @@ async function loadLocalEmbeddingChain(verbose = false, startTime = Date.now()):
     root: process.cwd(),
     dbPaths: [memoryDbPath, path.join(path.dirname(memoryDbPath), 'agentdb-memory.db')],
   });
-  // The agentic-flow and ruvector fallbacks below bundle MiniLM only; using
-  // them for any other configured dimension would mix vector sizes.
-  const bundledMiniLmFits = embCfg.dimension === DEFAULT_EMBEDDING_DIMENSION;
+  // Both fallback packages bundle MiniLM only. A different 384-dimension
+  // model still produces vectors in a different space.
+  const bundledMiniLmFits = canUseBundledMiniLm(embCfg);
 
   try {
     // ADR-094: prefer @huggingface/transformers (clears protobufjs <7.5.5
@@ -2510,9 +2513,11 @@ async function loadLocalEmbeddingChain(verbose = false, startTime = Date.now()):
     }
 
     // Fallback: Check for agentic-flow ReasoningBank embeddings (v3)
-    const reasoningBank = await import('agentic-flow/reasoningbank').catch(() => null);
+    const reasoningBank = bundledMiniLmFits
+      ? await import('agentic-flow/reasoningbank').catch(() => null)
+      : null;
 
-    if (bundledMiniLmFits && reasoningBank?.computeEmbedding) {
+    if (reasoningBank?.computeEmbedding) {
       if (verbose) {
         console.log('Loading agentic-flow ReasoningBank embedding model...');
       }
@@ -2541,7 +2546,7 @@ async function loadLocalEmbeddingChain(verbose = false, startTime = Date.now()):
     // v0.2.16: LoRA B=0 fix makes AdaptiveEmbedder safe (identity when untrained)
     // Note: isReady() returns false until first embed() call (lazy init), so we
     // skip the isReady() gate and verify with a probe embed instead.
-    const ruvector = await import('ruvector').catch(() => null);
+    const ruvector = bundledMiniLmFits ? await import('ruvector').catch(() => null) : null;
 
     if (ruvector?.initOnnxEmbedder) {
       try {
@@ -3110,7 +3115,7 @@ export async function storeEntry(options: {
           key: options.key,
           namespace: ns,
           content: options.value,
-        }).catch(() => {});
+        }, { tags: options.tags ?? [], expiresAt: bridgeResult.expiresAt ?? null }).catch(() => {});
       }
       return bridgeResult;
     }
@@ -3159,6 +3164,7 @@ export async function storeEntry(options: {
 
     const id = `entry_${Date.now()}_${Math.random().toString(36).substring(7)}`;
     const now = Date.now();
+    const expiresAt = ttl ? now + (ttl * 1000) : null;
 
     // Generate embedding if requested.
     // #2878: deliberately BEFORE the lock. Embedding generation can take
@@ -3243,7 +3249,7 @@ export async function storeEntry(options: {
           persistedProvenance,
           now,
           now,
-          ttl ? now + (ttl * 1000) : null
+          expiresAt
         ]);
       } catch (e) {
         // Don't leave the handle open (and the lock held) on a constraint
@@ -3267,7 +3273,7 @@ export async function storeEntry(options: {
         key,
         namespace,
         content: value
-      });
+      }, { tags, expiresAt });
     }
 
     return {

@@ -904,7 +904,7 @@ const listCommand: Command = {
     },
     {
       name: 'embeddings',
-      description: `ADR-472: with --format json, add each entry's stored embedding as int8+scale (embeddingQ8: {dims, scale, b64}); read-only, at most ${MAX_LIST_EMBEDDINGS} entries per call`,
+      description: `ADR-472: with --format json, add each entry's stored embedding as int8+scale (embeddingQ8: {dims, scale, b64}) and its content; read-only, at most ${MAX_LIST_EMBEDDINGS} entries per call`,
       type: 'boolean',
       default: false
     },
@@ -924,7 +924,7 @@ const listCommand: Command = {
     try {
       const { listEntries, resolveDbPath: _rdbList } = await import('../memory/memory-initializer.js');
       const dbPathList = _rdbList(ctx.flags.path as string | undefined);
-      const listResult = await listEntries({ namespace, limit, offset: 0, dbPath: dbPathList, tags, ...(includeEmbedding && { includeEmbedding: true }) });
+      const listResult = await listEntries({ namespace, limit, offset: 0, dbPath: dbPathList, tags, ...(includeEmbedding && { includeEmbedding: true, includeContent: true }) });
 
       if (!listResult.success) {
         output.printError(`Failed to list: ${listResult.error}`);
@@ -1227,6 +1227,7 @@ const statsCommand: Command = {
       // #5157: show a configured memory.backend beside the effective one —
       // the runtime has no backend selector, so it is never applied.
       const configured = resolveConfiguredMemoryBackend(ctx.cwd);
+      const vectors = statsResult.entriesWithEmbeddings ?? 0;
       const stats = {
         ...(unreadStore ? { unreadStore } : {}),
         ...(statsResult.truncated ? { truncated: true } : {}),
@@ -1234,8 +1235,8 @@ const statsCommand: Command = {
         ...(configured ? { configuredBackend: { ...configured, applied: false } } : {}),
         entries: {
           total: statsResult.totalEntries,
-          vectors: 0, // Would need vector backend support
-          text: statsResult.totalEntries
+          vectors,
+          text: statsResult.totalEntries - vectors
         },
         storage: {
           total: statsResult.totalSize ?? 'unknown',
@@ -1616,7 +1617,7 @@ const cleanupCommand: Command = {
         ],
         data: [
           { category: 'Expired (TTL)', count: result.candidates.expired },
-          { category: 'Stale (unused)', count: result.candidates.stale },
+          { category: 'Stale (age)', count: result.candidates.stale },
           { category: 'Low Quality', count: result.candidates.lowQuality },
           { category: output.bold('Total'), count: output.bold(String(result.candidates.total)) }
         ]

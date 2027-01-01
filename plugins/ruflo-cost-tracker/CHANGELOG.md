@@ -2,6 +2,14 @@
 
 Newest first. One `## <version> — <date>` heading per version, then `feat:`, `fix:`, `breaking:` and `chore:` bullets (ADR-478). Built from git history; older versions: `git log -- plugins/ruflo-cost-tracker`.
 
+## 0.31.8 — 2026-12-29
+- perf: session reports read the namespace with one `memory export` instead of one CLI call per session, falling back to per-key reads when export is unavailable (30 sessions: 16.9 s to 0.55 s).
+
+## 0.31.7 — 2026-12-26
+
+- fix: budget, summary, conversation, burn, anomaly, projection, counterfactual, export and federation read every row of their namespace. `memory list` returns the newest 20 unless given `--limit`, so totals stopped at 20 sessions, and a budget set before the last 20 sessions was reported as "no budget configured" with exit 0. `scripts/test-list-all-rows.mjs` guards it.
+- fix: a `memory list` whose JSON cannot be parsed is an error, like a failed one (#4711), instead of an empty namespace.
+
 ## 0.31.6 — 2026-12-13
 
 - Quote the skill `description` so YAML loaders read it as one string; an unquoted `: ` made the skill fail to load (#5384 by @dajiaohuang).
